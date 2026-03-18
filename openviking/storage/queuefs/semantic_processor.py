@@ -276,6 +276,70 @@ class SemanticProcessor(DequeueHandlerBase):
             return None
         return self._dag_executor.get_stats()
 
+    async def _process_single_directory(
+        self,
+        uri: str,
+        context_type: str,
+        children_uris: List[str],
+        file_paths: List[str],
+    ) -> None:
+        """Process single directory, generate .abstract.md and .overview.md."""
+        from openviking.storage.errors import LockAcquisitionError
+        from openviking.storage.transaction import TransactionContext, get_transaction_manager
+
+        viking_fs = get_viking_fs()
+        dir_path = viking_fs._uri_to_path(uri, ctx=self._current_ctx)
+
+        try:
+            # No undo entries recorded: semantic files (.overview.md / .abstract.md) are
+            # regenerable, so residual writes after a crash are acceptable.
+            async with TransactionContext(
+                get_transaction_manager(), "semantic", [dir_path], lock_mode="point"
+            ) as tx:
+                # 1. Collect .abstract.md from subdirectories
+                children_abstracts = await self._collect_children_abstracts(children_uris)
+
+                # 2. Concurrently generate summaries for files in directory
+                tasks = [
+                    self._generate_single_file_summary(fp, ctx=self._current_ctx)
+                    for fp in file_paths
+                ]
+                file_summaries = await asyncio.gather(*tasks)
+
+                # 3. Generate .overview.md
+                overview = await self._generate_overview(uri, file_summaries, children_abstracts)
+
+                # 4. Extract abstract from overview
+                abstract = self._extract_abstract_from_overview(overview)
+
+                # 5. Write files
+                await viking_fs.write_file(f"{uri}/.overview.md", overview, ctx=self._current_ctx)
+                await viking_fs.write_file(f"{uri}/.abstract.md", abstract, ctx=self._current_ctx)
+
+                logger.debug(f"Generated overview and abstract for {uri}")
+
+                # 6. Vectorize directory and files concurrently
+                vectorize_tasks = [
+                    self._vectorize_directory_simple(uri, context_type, abstract, overview),
+                    *(
+                        self._vectorize_single_file(
+                            parent_uri=uri,
+                            context_type=context_type,
+                            file_path=fp,
+                            summary_dict=summary,
+                        )
+                        for fp, summary in zip(file_paths, file_summaries)
+                    ),
+                ]
+                results = await asyncio.gather(*vectorize_tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        logger.error(f"Vectorization failed: {result}", exc_info=True)
+
+                await tx.commit()
+        except LockAcquisitionError:
+            logger.info(f"[SemanticProcessor] {uri} does not exist or is locked, skipping")
+
     async def _process_memory_directory(self, msg: SemanticMsg) -> None:
         """Process a memory directory with special handling.
 

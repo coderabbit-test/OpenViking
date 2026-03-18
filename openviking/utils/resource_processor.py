@@ -7,6 +7,7 @@ Handles coordinated writes and self-iteration processes
 as described in the OpenViking design document.
 """
 
+import asyncio
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -208,6 +209,49 @@ class ResourceProcessor:
                 pass
 
             return result
+
+        # ============ Phase 3.5: 首次添加立即落盘 ============
+        root_uri = result.get("root_uri")
+        temp_uri = result.get("temp_uri")  # temp_doc_uri
+
+        if root_uri and temp_uri:
+            viking_fs = get_viking_fs()
+            target_exists = await viking_fs.exists(root_uri, ctx=ctx)
+            if not target_exists:
+                # 第一次添加：事务保护下将 temp 移到 final
+                from openviking.storage.transaction import (
+                    TransactionContext,
+                    get_transaction_manager,
+                )
+
+                dst_path = viking_fs._uri_to_path(root_uri, ctx=ctx)
+                parent_path = dst_path.rsplit("/", 1)[0] if "/" in dst_path else dst_path
+
+                # 确保父目录存在
+                parent_uri = "/".join(root_uri.rsplit("/", 1)[:-1])
+                if parent_uri:
+                    await viking_fs.mkdir(parent_uri, exist_ok=True, ctx=ctx)
+
+                async with TransactionContext(
+                    get_transaction_manager(),
+                    "finalize_from_temp",
+                    [parent_path],
+                    lock_mode="point",
+                ) as tx:
+                    seq = tx.record_undo("fs_write_new", {"uri": dst_path})
+                    src_path = viking_fs._uri_to_path(temp_uri, ctx=ctx)
+                    await asyncio.to_thread(viking_fs.agfs.mv, src_path, dst_path)
+                    tx.mark_completed(seq)
+                    await tx.commit()
+
+                # 清理 temp 根目录
+                try:
+                    await viking_fs.delete_temp(parse_result.temp_dir_path, ctx=ctx)
+                except Exception:
+                    pass
+
+                # 更新 temp_uri → DAG 直接在 final 上跑
+                result["temp_uri"] = root_uri
 
         # ============ Phase 4: Optional Steps ============
         build_index = kwargs.get("build_index", True)

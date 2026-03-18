@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -20,6 +21,9 @@ class _FakeVikingFS:
 
     async def write_file(self, path, content, ctx=None):
         self.writes.append((path, content))
+
+    def _uri_to_path(self, uri, ctx=None):
+        return uri.replace("viking://", "/local/acc1/")
 
 
 class _FakeProcessor:
@@ -73,6 +77,22 @@ async def test_semantic_dag_stats_collects_nodes(monkeypatch):
     monkeypatch.setattr(
         "openviking.storage.queuefs.embedding_tracker.EmbeddingTaskTracker.get_instance",
         lambda: _DummyTracker(),
+    )
+
+    # Mock transaction layer: TransactionContext as no-op passthrough
+    mock_tx = MagicMock()
+    mock_tx.commit = AsyncMock()
+    monkeypatch.setattr(
+        "openviking.storage.transaction.context_manager.TransactionContext.__aenter__",
+        AsyncMock(return_value=mock_tx),
+    )
+    monkeypatch.setattr(
+        "openviking.storage.transaction.context_manager.TransactionContext.__aexit__",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "openviking.storage.transaction.get_transaction_manager",
+        lambda: MagicMock(),
     )
 
     processor = _FakeProcessor()

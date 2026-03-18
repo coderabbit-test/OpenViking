@@ -505,11 +505,15 @@ class SemanticDagExecutor:
         return results
 
     async def _overview_task(self, dir_uri: str) -> None:
+        from openviking.storage.errors import LockAcquisitionError
+        from openviking.storage.transaction import TransactionContext, get_transaction_manager
+
         node = self._nodes.get(dir_uri)
         if not node:
             return
         need_vectorize = True
         children_changed = True
+        abstract = ""
         try:
             overview = None
             abstract = None
@@ -531,11 +535,22 @@ class SemanticDagExecutor:
                     )
                 abstract = self._processor._extract_abstract_from_overview(overview)
 
+            dir_path = self._viking_fs._uri_to_path(dir_uri, ctx=self._ctx)
             try:
-                await self._viking_fs.write_file(f"{dir_uri}/.overview.md", overview, ctx=self._ctx)
-                await self._viking_fs.write_file(f"{dir_uri}/.abstract.md", abstract, ctx=self._ctx)
-            except Exception as e:
-                logger.warning(f"Failed to write overview/abstract for {dir_uri}: {e}")
+                # No undo entries recorded: semantic files (.overview.md / .abstract.md) are
+                # regenerable, so residual writes after a crash are acceptable.
+                async with TransactionContext(
+                    get_transaction_manager(), "semantic_dag", [dir_path], lock_mode="point"
+                ) as tx:
+                    await self._viking_fs.write_file(
+                        f"{dir_uri}/.overview.md", overview, ctx=self._ctx
+                    )
+                    await self._viking_fs.write_file(
+                        f"{dir_uri}/.abstract.md", abstract, ctx=self._ctx
+                    )
+                    await tx.commit()
+            except LockAcquisitionError:
+                logger.info(f"[SemanticDag] {dir_uri} does not exist or is locked, skipping")
 
             try:
                 if need_vectorize:
@@ -554,7 +569,6 @@ class SemanticDagExecutor:
 
         except Exception as e:
             logger.error(f"Failed to generate overview for {dir_uri}: {e}", exc_info=True)
-            abstract = ""
         finally:
             self._stats.done_nodes += 1
             self._stats.in_progress_nodes = max(0, self._stats.in_progress_nodes - 1)

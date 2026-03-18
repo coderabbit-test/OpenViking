@@ -13,6 +13,7 @@ import botocore
 import pytest
 
 from openviking.agfs_manager import AGFSManager
+from openviking.storage.transaction import init_transaction_manager, reset_transaction_manager
 from openviking.storage.viking_fs import VikingFS, init_viking_fs
 from openviking_cli.utils.config.agfs_config import AGFSConfig
 
@@ -46,7 +47,8 @@ def load_agfs_config() -> AGFSConfig:
 
 
 AGFS_CONF = load_agfs_config()
-AGFS_CONF.mode = "http-client"
+if AGFS_CONF is not None:
+    AGFS_CONF.mode = "http-client"
 
 # 2. Skip tests if no S3 config found or backend is not S3
 pytestmark = pytest.mark.skipif(
@@ -81,11 +83,13 @@ async def viking_fs_instance():
     # Create AGFS client
     agfs_client = create_agfs_client(AGFS_CONF)
 
-    # Initialize VikingFS with client
+    # Initialize TransactionManager and VikingFS with client
+    init_transaction_manager(agfs=agfs_client)
     vfs = init_viking_fs(agfs=agfs_client)
 
     yield vfs
 
+    reset_transaction_manager()
     # AGFSManager.stop is synchronous
     manager.stop()
 
